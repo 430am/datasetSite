@@ -1,0 +1,11 @@
+{
+  "name": "dataset-site",
+  "private": true,
+  "workspaces": ["api"],
+  "scripts": {
+    "test": "node --test api/test/*.test.js",
+    "check": "node --check api/src/functions.js && node --check api/src/handlers.js && node --check frontend/app.js && node --check api/promote.js",
+    "promote": "node api/promote.js"
+  },
+  "engines": { "node": ">=22 <23" }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "dataset-api",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "main": "src/functions.js",
+  "engines": { "node": ">=22 <23" },
+  "dependencies": {
+    "@azure/functions": "^4.7.0",
+    "@azure/identity": "^4.6.0",
+    "@azure/storage-blob": "^12.27.0"
+  }
+}

@@ -1,0 +1,8 @@
+node_modules/
+api/local.settings.json
+.env
+*.zip
+infra/main.json
+.azure/
+.swa/
+coverage/

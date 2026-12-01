@@ -1,0 +1,12 @@
+:root { color-scheme: light; font-family: system-ui, sans-serif; color: #17283b; background: #f5f7fa; }
+body { margin: 0; }
+main { max-width: 64rem; margin: 3rem auto; padding: 1.5rem; }
+header { border-bottom: 1px solid #c1ccda; padding-bottom: 1rem; }
+a { color: #0055a4; }
+.banner { padding: 1rem; background: #e2edfa; border-left: 4px solid #0055a4; }
+table { width: 100%; border-collapse: collapse; margin: 1rem 0; }
+caption { text-align: left; padding-bottom: 0.75rem; }
+th, td { padding: 0.75rem; text-align: left; border-bottom: 1px solid #c1ccda; overflow-wrap: anywhere; }
+button, select { font: inherit; padding: 0.5rem; }
+button { cursor: pointer; }
+:focus-visible { outline: 3px solid #0055a4; outline-offset: 3px; }

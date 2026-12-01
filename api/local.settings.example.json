@@ -1,0 +1,9 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "FUNCTIONS_WORKER_RUNTIME": "node",
+    "AzureWebJobsStorage__accountName": "REPLACE_WITH_RUNTIME_STORAGE",
+    "DATASET_STORAGE_ACCOUNT": "REPLACE_WITH_DATASET_STORAGE",
+    "PUBLIC_ACCESS_ENABLED": "false"
+  }
+}
