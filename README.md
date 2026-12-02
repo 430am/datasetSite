@@ -4,6 +4,17 @@ Plain HTML/JavaScript on Azure Static Web Apps (SWA Standard), linked to one
 Node.js 22 Azure Function App on a Linux Basic B1 plan. The API uses a system-assigned
 managed identity, not a storage key. No frontend build, database, or CI pipeline.
 
+Start with [Deploy](#deploy) for setup, [Operate](#operate) for releases and
+troubleshooting, and [Validate](#validate) before sharing the site. See the
+[backlog](BACKLOG.md) for known gaps and planned work.
+
+| Path | Purpose |
+|---|---|
+| [frontend/](frontend/) | Static page, styles, browser code, and SWA route configuration |
+| [api/](api/) | Functions HTTP handlers, Blob Storage integration, and tests |
+| [api/promote.js](api/promote.js) | Operator-only command for copying a blob to the next release stage |
+| [infra/main.bicep](infra/main.bicep) | Azure resources and managed-identity role assignments |
+
 ## Architecture and access
 
 - **Existing dataset storage:** three private containers, `internal`,
@@ -55,14 +66,33 @@ Bicep, and SWA CLI v2 (`npm install --global @azure/static-web-apps-cli@2`).
 Your Azure identity needs resource deployment and role-assignment permissions
 in the existing dataset resource group (for example, Owner).
 
-The dataset account must use general-purpose v2 with LRS or ZRS redundancy
-(not geo-redundancy, to keep data in one region), accessible over its
-public HTTPS blob endpoint from the Function App and download clients. A private
-endpoint/firewall-only deployment needs additional networking and is out of scope.
-Start with non-sensitive test data; creating the three containers sets their
-container-level anonymous access to `None`, including if those names already exist.
+The existing dataset account must be StorageV2 with LRS or ZRS redundancy to
+keep data in one region. Confirm the subscription has capacity for one Linux B1
+App Service instance in that region. Resource-provider registration may need a
+subscription administrator even if you have Owner on the resource group.
 
-Run from the repository root, replacing the first three values:
+Check the approved network paths before deploying. A managed identity or a SAS
+authorizes an operation but does not bypass a storage firewall or perimeter.
+
+| From | To | Why |
+|---|---|---|
+| Function App | Runtime storage | Functions host storage and keys |
+| Function App | Dataset blob endpoint | List files and obtain user-delegation keys |
+| Reader's browser | Dataset blob endpoint | Download directly with a SAS; SWA does not proxy file bytes |
+| Operator's machine | Dataset blob endpoint | Upload files and request promotion |
+
+The template does not configure VNet integration, private endpoints, private
+DNS, or network security perimeter rules. If policy disables an endpoint or
+limits it to selected networks, confirm reachability from the relevant clients.
+In particular, connecting the Function to private storage does not make that
+storage reachable from an external reader's browser. Do not relax network policy
+or enable anonymous blob access to make a smoke test pass.
+
+Start with non-sensitive test data. Bicep sets anonymous access to `None` on
+the three stage containers, including if they already exist.
+
+Run from the repository root, replacing the subscription, resource group, and
+storage account placeholders:
 
 ```bash
 set -euo pipefail
@@ -70,7 +100,10 @@ az login
 az account set --subscription "<subscription-id>"
 export RG="<existing-dataset-resource-group>"
 export DATASET_STORAGE_ACCOUNT="<existing-dataset-account>"
-export REGION="$(az storage account show -g "$RG" -n "$DATASET_STORAGE_ACCOUNT" --query location -o tsv)"
+REGION="$(az storage account show -g "$RG" -n "$DATASET_STORAGE_ACCOUNT" --query location -o tsv)"
+
+az storage account show -g "$RG" -n "$DATASET_STORAGE_ACCOUNT" \
+  --query '{kind:kind,sku:sku.name,region:location,network:publicNetworkAccess,firewall:networkRuleSet.defaultAction}'
 
 for provider in Microsoft.Web Microsoft.Storage Microsoft.Insights Microsoft.OperationalInsights; do
   az provider register --namespace "$provider" --wait
@@ -87,28 +120,39 @@ Never enable anonymous access on `internal` or `external-preview`.
 
 ### 2. Provision and link the backend
 
+Validate before creating resources. If Azure reports `InternalSubscriptionIsOverQuotaForSku`
+with a B1 limit of zero, resolve the regional quota with a subscription
+administrator before retrying. Do not move only part of the stack to work around it.
+
 ```bash
+az deployment group validate -g "$RG" --template-file infra/main.bicep \
+  --parameters datasetStorageAccountName="$DATASET_STORAGE_ACCOUNT" location="$REGION" -o none
 az deployment group create -g "$RG" -n dataset-site \
   --template-file infra/main.bicep \
   --parameters datasetStorageAccountName="$DATASET_STORAGE_ACCOUNT" location="$REGION"
 
-export FUNCTION_APP="$(az deployment group show -g "$RG" -n dataset-site --query properties.outputs.functionAppName.value -o tsv)"
-export FUNCTION_ID="$(az deployment group show -g "$RG" -n dataset-site --query properties.outputs.functionAppId.value -o tsv)"
-export SWA="$(az deployment group show -g "$RG" -n dataset-site --query properties.outputs.staticWebAppName.value -o tsv)"
-export SITE_URL="$(az deployment group show -g "$RG" -n dataset-site --query properties.outputs.siteUrl.value -o tsv)"
+FUNCTION_APP="$(az deployment group show -g "$RG" -n dataset-site --query properties.outputs.functionAppName.value -o tsv)"
+FUNCTION_ID="$(az deployment group show -g "$RG" -n dataset-site --query properties.outputs.functionAppId.value -o tsv)"
+SWA="$(az deployment group show -g "$RG" -n dataset-site --query properties.outputs.staticWebAppName.value -o tsv)"
+SITE_URL="$(az deployment group show -g "$RG" -n dataset-site --query properties.outputs.siteUrl.value -o tsv)"
+RUNTIME_STORAGE_ACCOUNT="$(az deployment group show -g "$RG" -n dataset-site --query properties.outputs.runtimeStorageAccountName.value -o tsv)"
 
 az staticwebapp backends link -g "$RG" -n "$SWA" \
   --backend-resource-id "$FUNCTION_ID" --backend-region "$REGION"
 
-az webapp auth show -g "$RG" -n "$FUNCTION_APP" \
-  --query '{enabled:platform.enabled,required:globalValidation.requireAuthentication,unauthenticated:globalValidation.unauthenticatedClientAction,swa:identityProviders.azureStaticWebApps}'
+az staticwebapp backends show -g "$RG" -n "$SWA" \
+  --query '[].{backend:backendResourceId,region:region,state:provisioningState}'
+az rest --method get \
+  --url "https://management.azure.com$FUNCTION_ID/config/authsettingsV2/list?api-version=2023-12-01" \
+  --query 'properties.{enabled:platform.enabled,required:globalValidation.requireAuthentication,swaEnabled:identityProviders.azureStaticWebApps.enabled,swaHost:identityProviders.azureStaticWebApps.registration.clientId}'
 ```
 
-**Security gate:** verify platform authentication is enabled, authentication is
-required, unauthenticated requests return 401, and the Azure Static Web Apps
-provider is enabled and registered to this SWA. Linking installs this provider
-and its service-to-service trust. Do not replace it with ordinary end-user Easy
-Auth or add alternative backend identity providers. **Do not proceed without it.**
+**Security gate:** the production link must show `$FUNCTION_ID`, `$REGION`, and
+`Succeeded`. In Auth V2, all three booleans must be true, and `swaHost` must match
+`${SITE_URL#https://}`. Linking installs this service-to-service provider.
+Do not replace it with ordinary end-user Easy Auth or add alternative backend
+identity providers. **Do not proceed without it.** After deployment, verify
+direct requests fail with HTTP 401 using the [release checks](#validate).
 The API trusts SWA's `x-ms-client-principal` header only behind this boundary.
 Functions use `authLevel: anonymous` because SWA's gateway and platform
 authentication, not function keys, establish backend trust.
@@ -117,7 +161,7 @@ Role assignments can take several minutes to propagate. The Function identity
 gets Blob Data Reader only on the three dataset containers, Storage Blob
 Delegator on the dataset account, Blob Data Owner on its runtime account, and
 Monitoring Metrics Publisher on Application Insights. It cannot modify datasets.
-No storage keys or connection strings are deployed.
+No storage keys or storage connection strings are deployed.
 
 ### 3. Deploy code (no CI required)
 
@@ -134,21 +178,51 @@ az functionapp deployment source config-zip -g "$RG" -n "$FUNCTION_APP" --src "$
 rm "$PACKAGE"
 rmdir "$BUILD_DIR"
 
-export SWA_CLI_DEPLOYMENT_TOKEN="$(az staticwebapp secrets list -g "$RG" -n "$SWA" --query properties.apiKey -o tsv)"
-swa deploy frontend --env production
-unset SWA_CLI_DEPLOYMENT_TOKEN
+(
+  set -e
+  set +x
+  SWA_CLI_DEPLOYMENT_TOKEN="$(az staticwebapp secrets list -g "$RG" -n "$SWA" --query properties.apiKey -o tsv)"
+  if [ -z "$SWA_CLI_DEPLOYMENT_TOKEN" ]; then
+    echo "No SWA deployment token was returned for $SWA." >&2
+    exit 1
+  fi
+  export SWA_CLI_DEPLOYMENT_TOKEN
+  swa deploy frontend --env production
+)
 echo "$SITE_URL"
 ```
 
-Treat the SWA deployment token as a secret; do not echo it or commit it.
+The subshell keeps the SWA deployment token out of the parent shell. Treat it
+as a secret; do not echo it, record it in logs, or commit it.
 SCM/FTP basic publishing credentials are disabled; use a current CLI's Entra
 deployment authentication. The Application Insights connection string identifies
 the telemetry destination; ingestion uses managed identity.
 
+If ZIP deployment times out after `Waiting SCM site to be updated with the latest
+app settings`, the CLI has not uploaded the package yet. It first sets
+`SCM_DO_BUILD_DURING_DEPLOYMENT=false`, then checks SCM's `/api/settings` with a
+hard-coded 30-second timeout; `--timeout` does not extend that check. The template
+sets remote build to false up front because dependencies are already packaged.
+For an app provisioned before that setting was added, confirm the failed command
+saved it, then retry using the same ZIP:
+
+```bash
+az functionapp config appsettings list -g "$RG" -n "$FUNCTION_APP" \
+  --query "[?name=='SCM_DO_BUILD_DURING_DEPLOYMENT'].value" -o tsv
+# If the value is false, the retry skips the settings update and its SCM check.
+az functionapp deployment source config-zip -g "$RG" -n "$FUNCTION_APP" --src "$PACKAGE"
+```
+
+If it still fails, check the app's state and connectivity to its SCM hostname.
+An unauthenticated HTTP 401 from SCM is expected and confirms connectivity, not
+deployment health. Keep basic publishing credentials disabled. The Node.js
+end-of-life warning is separate from this timeout.
+
 Repeat step 3 for code changes. Reapply infrastructure with the desired
 `publicAccessEnabled` value for infrastructure changes, then **repeat the backend
 link command and security checks**: the template intentionally restores a
-fail-closed authentication configuration. This can briefly interrupt the API.
+fail-closed authentication configuration. This can briefly interrupt the API. A
+link record alone does not prove that the Auth V2 provider is configured correctly.
 
 ### 4. Invite readers
 
@@ -185,9 +259,16 @@ az role assignment create --assignee-object-id "<operator-Entra-object-id>" \
   --assignee-principal-type User --role "Storage Blob Data Contributor" --scope "$DATASET_ID"
 ```
 
-Use `az login` as that operator. If the original dataset is elsewhere in this
-account, seed `internal` with Storage Explorer's copy operation using Entra
-authentication; verify the destination before deleting anything. For a local file:
+Use `az login` as that operator, select the deployment subscription, and export
+`DATASET_STORAGE_ACCOUNT`. Run `npm ci` and `npm run promote` from the repository
+root, where the workspace `package.json` lives. An npm `ENOENT` for `package.json`
+means npm did not reach the promotion tool; change to the repository root rather
+than creating a manifest in the data directory.
+
+If the original dataset is elsewhere in this account, seed `internal` with
+Storage Explorer's copy operation using Entra authentication; verify the
+destination before deleting anything. For a local file (adjust `--file` to point
+to the source on disk):
 
 ```bash
 az storage blob upload --account-name "$DATASET_STORAGE_ACCOUNT" --auth-mode login \
@@ -224,16 +305,20 @@ After reviewing every file in `public`, set the Function application setting:
 
 ```bash
 az functionapp config appsettings set -g "$RG" -n "$FUNCTION_APP" \
-  --settings PUBLIC_ACCESS_ENABLED=true
+  --settings PUBLIC_ACCESS_ENABLED=true -o none
 # Disable new anonymous lists/links:
 az functionapp config appsettings set -g "$RG" -n "$FUNCTION_APP" \
-  --settings PUBLIC_ACCESS_ENABLED=false
+  --settings PUBLIC_ACCESS_ENABLED=false -o none
 ```
 
 Run only the desired command. Settings changes restart the API. For subsequent
 infrastructure deployments, also pass `publicAccessEnabled=true` if publication
 should remain enabled; the default is false. Public blobs are still private at
 the storage layer, so an unsigned direct blob URL must fail.
+
+If the Functions worker logs `PUBLIC_ACCESS_ENABLED must be true or false`,
+correct the live setting using the appropriate lowercase command above. Older
+templates could write `True` or `False`, preventing any API routes from loading.
 
 For emergency revocation, disable publication, remove private-stage roles as
 appropriate, and revoke the account's user-delegation keys:
@@ -268,14 +353,52 @@ Gateway-rejected requests do not reach the handler. A successful download event
 means a link was issued, not that a download completed; enable Storage diagnostic
 read logs separately if actual blob-read auditing is required.
 
-- **401:** not signed in, expired session, or backend link/authentication problem.
+- **Azure “new site” page:** verify the URL is `$SITE_URL` and deploy the
+  `frontend` folder to that SWA's production environment. An API ZIP deploy does
+  not publish the frontend.
+- **401:** if the response contains the API's sign-in error, sign in again.
+  If a valid signed-in session still fails at the gateway, verify the production
+  link and backend Auth V2 settings. Direct backend requests should return 401.
 - **403:** missing stage role or public access disabled.
-- **404:** missing container/blob.
+- **404 with `File or container not found.`:** the handler reached storage;
+  verify the selected stage and exact, case-sensitive blob name.
+- **404 with an empty body or `Request failed (404).`:** check whether `files`
+  and `download` are registered and whether SWA points to that Function App.
+  A successful ZIP deployment does not prove the worker loaded the routes.
 - **503:** storage/RBAC/network failure. Look up `dataset_error` by request ID,
   inspect host logs, and allow time for role propagation; do not weaken authorization.
-- **Startup failure:** invalid environment settings, runtime-storage RBAC, or deployment packaging.
+- **`Unable to access AzureWebJobsStorage` / `AuthorizationFailure`:** check
+  runtime storage network access and DNS from the Function App, then confirm
+  `Storage Blob Data Owner` on that account. The role alone does not fix a
+  blocked network path. The host can report unhealthy even when the routes
+  return responses, so verify this separately.
+- **Other startup failure:** check `PUBLIC_ACCESS_ENABLED`, `DATASET_STORAGE_ACCOUNT`,
+  worker logs, and the ZIP's root layout and installed dependencies.
 - **SAS returns 403:** check expiry, storage firewall, delegation-key revocation,
   and whether the Function identity still has container read permission.
+
+Useful read-only checks:
+
+```bash
+az functionapp function list -g "$RG" -n "$FUNCTION_APP" --query '[].name'
+az webapp log deployment list -g "$RG" -n "$FUNCTION_APP" \
+  --query '[].{id:id,status:status,complete:complete}'
+az storage account show -g "$RG" -n "$RUNTIME_STORAGE_ACCOUNT" \
+  --query '{network:publicNetworkAccess,firewall:networkRuleSet.defaultAction,privateEndpoints:privateEndpointConnections[].id}'
+```
+
+In the Function App's Application Insights **Logs**, check for recent host
+errors after a restart. In the Log Analytics workspace, use `AppTraces`,
+`TimeGenerated`, and `Message` in place of `traces`, `timestamp`, and `message`.
+
+```kusto
+traces
+| where timestamp > ago(30m)
+| where message contains "Unable to access AzureWebJobsStorage"
+    or message contains "Worker was unable to load entry point"
+| project timestamp, message
+| order by timestamp desc
+```
 
 ## Configuration and API reference
 
@@ -312,9 +435,14 @@ az bicep build --file infra/main.bicep --stdout > /dev/null
 
 Tests cover authorization isolation, anonymous publication gating, malformed
 requests, pagination, SAS permissions/expiry, promotion transitions, copy failure,
-and no-overwrite conditions. Storage is mocked; these are not Azure integration tests.
+and no-overwrite conditions. Storage operations are mocked; these are not Azure
+integration tests. Bicep compilation does not validate quota, policy, or reachability.
 
-Before sharing the site, run these checks against the actual deployment:
+Before sharing the site, confirm both functions are registered and recent host
+logs show no repeated runtime-storage errors. Then run these checks against the
+actual deployment with non-sensitive sample data. Run the publication toggle
+checks in an isolated test deployment or an approved test window, and restore the
+previous setting afterward.
 
 1. **Direct backend:** both an ordinary request and a forged identity request
    below must return **401**. A 200 or an API-level 403 is not acceptable: the

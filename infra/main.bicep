@@ -90,8 +90,9 @@ resource functionApp 'Microsoft.Web/sites@2023-12-01' = {
         { name: 'AzureWebJobsStorage__accountName', value: runtimeStorage.name }
         { name: 'AzureWebJobsStorage__credential', value: 'managedidentity' }
         { name: 'WEBSITE_RUN_FROM_PACKAGE', value: '1' }
+        { name: 'SCM_DO_BUILD_DURING_DEPLOYMENT', value: 'false' }
         { name: 'DATASET_STORAGE_ACCOUNT', value: dataset.name }
-        { name: 'PUBLIC_ACCESS_ENABLED', value: string(publicAccessEnabled) }
+        { name: 'PUBLIC_ACCESS_ENABLED', value: publicAccessEnabled ? 'true' : 'false' }
         { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: insights.properties.ConnectionString }
         { name: 'APPLICATIONINSIGHTS_AUTHENTICATION_STRING', value: 'Authorization=AAD' }
       ]
