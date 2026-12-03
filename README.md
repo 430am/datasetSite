@@ -3,6 +3,7 @@
 Plain HTML/JavaScript on Azure Static Web Apps (SWA Standard), linked to one
 Node.js 22 Azure Function App on a Linux Basic B1 plan. The API uses a system-assigned
 managed identity, not a storage key. No frontend build, database, or CI pipeline.
+An optional, separate admin Function App can [email reader invitations](#optional-email-invitations).
 
 Start with [Deploy](#deploy) for setup, [Operate](#operate) for releases and
 troubleshooting, and [Validate](#validate) before sharing the site. See the
@@ -13,6 +14,7 @@ troubleshooting, and [Validate](#validate) before sharing the site. See the
 | [frontend/](frontend/) | Static page, styles, browser code, and SWA route configuration |
 | [api/](api/) | Functions HTTP handlers, Blob Storage integration, and tests |
 | [api/promote.js](api/promote.js) | Operator-only command for copying a blob to the next release stage |
+| [invitations/](invitations/) | Optional Entra-protected invitation form and email handler |
 | [infra/main.bicep](infra/main.bicep) | Azure resources and managed-identity role assignments |
 
 ## Architecture and access
@@ -169,7 +171,7 @@ Package the API and the locked, root-workspace dependencies. This excludes the
 workspace symlink and local settings; zip contents must have `host.json` at root:
 
 ```bash
-npm ci --omit=dev
+npm ci --omit=dev --workspace api
 BUILD_DIR="$(mktemp -d)"
 PACKAGE="$BUILD_DIR/api.zip"
 (cd api && zip -qr "$PACKAGE" host.json package.json access.json src)
@@ -244,6 +246,103 @@ az staticwebapp users invite -g "$RG" -n "$SWA" \
 Manage/remove roles in SWA Role management; ask users to sign out and back in
 after changes. Existing login sessions may retain old role claims until refreshed.
 Uninvited Microsoft users can sign in but cannot read either private stage.
+
+### Optional email invitations
+
+The invitation app is an Azure Commercial add-on. It reuses the Linux plan and
+Application Insights component, but has its own Function App, runtime storage,
+and identity. It is not linked as the SWA backend and cannot read dataset blobs.
+The Azure portal invitation flow above still works.
+
+1. In the subscription's Entra tenant, choose a **verified custom DNS domain**
+   you manage. In [Email Communication Services](https://learn.microsoft.com/en-us/azure/communication-services/quickstarts/email/add-custom-verified-domains),
+   verify that same domain separately, complete SPF/DKIM setup, and
+   [link it to a dedicated ACS resource](https://learn.microsoft.com/en-us/azure/communication-services/quickstarts/email/connect-email-communication-resource)
+   in the dataset resource group. Note its MailFrom address. An Entra default
+   `onmicrosoft.com` domain is not a substitute for a domain whose DNS you
+   control. Enable ACS email operational logs before testing delivery. The
+   deployment identity needs permission to create custom RBAC roles and scoped
+   assignments. The service uses the documented ACS read/write actions on that
+   dedicated ACS resource only; do not reuse it for unrelated mail.
+2. Register a **single-tenant** Entra application in the subscription's tenant.
+   Define an app role with value `Dataset.Invite` and allowed member type
+   **Users/Groups**, not Applications. In its Enterprise application, set
+   **Assignment required** to **Yes**, explicitly assign approved staff to
+   `Dataset.Invite`, and apply your administrator MFA policy. This is separate
+   from the SWA reader roles.
+3. From the repository root, with the Azure Commercial subscription selected,
+   substitute these values and deploy the add-on. Set `PLAN` to the existing
+   Linux plan name and `SENDER_LOCAL_PART` to the exact MailFrom local part.
+
+   ```bash
+   RG="<dataset-resource-group>"
+   PLAN="<existing-linux-plan>"
+   SWA="<existing-static-web-app>"
+   INSIGHTS="<existing-application-insights>"
+   ACS="<dedicated-communication-services-resource>"
+   SENDER_DOMAIN="<verified-custom-domain>"
+   SENDER_LOCAL_PART="DoNotReply"
+   ADMIN_CLIENT_ID="<entra-application-client-id>"
+   REGION="$(az appservice plan show -g "$RG" -n "$PLAN" --query location -o tsv)"
+
+   az deployment group create -g "$RG" -n dataset-invitations \
+     --template-file infra/invitations.bicep \
+     --parameters location="$REGION" planName="$PLAN" staticWebAppName="$SWA" \
+     applicationInsightsName="$INSIGHTS" communicationServiceName="$ACS" \
+     senderDomain="$SENDER_DOMAIN" senderLocalPart="$SENDER_LOCAL_PART" \
+     adminClientId="$ADMIN_CLIENT_ID"
+
+   ADMIN_APP="$(az deployment group show -g "$RG" -n dataset-invitations --query properties.outputs.functionName.value -o tsv)"
+   ADMIN_ORIGIN="$(az deployment group show -g "$RG" -n dataset-invitations --query properties.outputs.adminOrigin.value -o tsv)"
+   ADMIN_IDENTITY="$(az deployment group show -g "$RG" -n dataset-invitations --query properties.outputs.identityResourceId.value -o tsv)"
+   ```
+
+4. On the Entra app registration, add the **Web** redirect URI
+   `$ADMIN_ORIGIN/.auth/login/aad/callback`. Add a [managed identity federated credential](https://learn.microsoft.com/en-us/azure/app-service/configure-authentication-provider-aad#use-a-managed-identity-instead-of-a-secret)
+   for the user-assigned managed identity at `$ADMIN_IDENTITY` (the template
+   configures Easy Auth to use it). Do not enable implicit grant or create a
+   client secret. Confirm approved connectivity from the Function App to its
+   runtime storage, Azure Resource Manager, and ACS. As with the reader app,
+   the template does not configure VNet integration or private endpoints.
+5. Before deploying code, verify that App Service Authentication requires
+   authentication and only the single-tenant Microsoft provider is configured.
+   Do not disable Easy Auth: it validates the identity and supplies the trusted
+   claims used to check the app role.
+
+   ```bash
+   npm ci --omit=dev --workspace invitations
+   BUILD_DIR="$(mktemp -d)"
+   PACKAGE="$BUILD_DIR/invitations.zip"
+   (cd invitations && zip -qr "$PACKAGE" host.json package.json src)
+   zip -qr "$PACKAGE" node_modules -x 'node_modules/dataset-invitations' 'node_modules/dataset-invitations/*'
+   az functionapp deployment source config-zip -g "$RG" -n "$ADMIN_APP" --src "$PACKAGE"
+   rm "$PACKAGE"
+   rmdir "$BUILD_DIR"
+   printf '%s\n' "$ADMIN_ORIGIN/.auth/login/aad?post_login_redirect_uri=/api/invitations"
+   ```
+
+Open the printed sign-in URL, enter the intended recipient's Microsoft account,
+and select **Internal** or **External preview**. Verify the recipient's
+organizational identity before sending an Internal invitation. A `202` means
+ACS accepted the message for processing, not that it arrived. Send attempts
+(including upstream failures) share a cap of 10 per UTC day. Invitations are
+valid for redemption for 24 hours; accepted roles do not expire automatically.
+Revoke reader access in SWA Role Management. The SWA limit of 25 users with
+invitation-based custom roles still applies.
+
+The form submits same-origin `POST /api/invitations` with JSON such as
+`{"email":"reader@example.com","stage":"external-preview"}`. The response includes
+a message and request ID, not the link. Look up the `dataset_invitation` event
+in restricted Application Insights logs; it does not contain email addresses
+or links. For an unknown send outcome, use the request ID (also the ACS
+operation ID) to check [ACS send status](https://learn.microsoft.com/en-us/rest/api/communication/email/email/get-send-result)
+before resending.
+
+Before granting production access, verify on a test deployment: signed-out
+requests get `401`; an authenticated user without `Dataset.Invite` cannot use the
+handler; a test recipient receives the message and gets only the selected reader
+role after redemption; the wrong Microsoft account cannot redeem it. Verify the
+same checks after changing Entra or Function authentication settings.
 
 ## Operate
 

@@ -1,0 +1,17 @@
+{
+  "version": "2.0",
+  "logging": {
+    "logLevel": {
+      "default": "Warning",
+      "Host.Results": "Information",
+      "Function": "Information"
+    },
+    "applicationInsights": {
+      "samplingSettings": { "isEnabled": false },
+      "enableDependencyTracking": false
+    }
+  },
+  "extensions": {
+    "http": { "routePrefix": "api", "maxOutstandingRequests": 20, "maxConcurrentRequests": 5 }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "dataset-invitations",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "main": "src/functions.js",
+  "engines": { "node": ">=22 <23" },
+  "dependencies": {
+    "@azure/communication-email": "^1.0.0",
+    "@azure/functions": "^4.7.0",
+    "@azure/identity": "^4.6.0",
+    "@azure/storage-blob": "^12.27.0"
+  }
+}

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Invite a dataset reader</title>
+  <script src="/api/invitations/admin.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Invite a dataset reader</h1>
+    <p>Verify the recipient's organizational identity before granting Internal access.</p>
+    <p>Send to the Microsoft account the recipient will use. The link can be redeemed for 24 hours; access lasts until removed in Azure.</p>
+    <form method="post">
+      <p><label>Email address <input name="email" type="email" required maxlength="254"></label></p>
+      <p><label>Stage
+        <select name="stage" required>
+          <option value="">Select a stage</option>
+          <option value="external-preview">External preview</option>
+          <option value="internal">Internal</option>
+        </select>
+      </label></p>
+      <button type="submit" disabled>Send invitation</button>
+    </form>
+    <p id="status" role="status"></p>
+    <p><a href="/.auth/logout">Sign out</a></p>
+  </main>
+</body>
+</html>

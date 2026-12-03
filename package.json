@@ -1,10 +1,10 @@
 {
   "name": "dataset-site",
   "private": true,
-  "workspaces": ["api"],
+  "workspaces": ["api", "invitations"],
   "scripts": {
-    "test": "node --test api/test/*.test.js",
-    "check": "node --check api/src/functions.js && node --check api/src/handlers.js && node --check frontend/app.js && node --check api/promote.js",
+    "test": "node --test api/test/*.test.js invitations/test/*.test.js",
+    "check": "node --check api/src/functions.js && node --check api/src/handlers.js && node --check frontend/app.js && node --check api/promote.js && node --check invitations/src/functions.js && node --check invitations/src/admin.js",
     "promote": "node api/promote.js"
   },
   "engines": { "node": ">=22 <23" }
